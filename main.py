@@ -3,6 +3,7 @@ import argparse
 import os
 from pathlib import Path
 from agent_nodes import preProcessing_Interview, graph
+from practice_report import save_report
 from utils import summarize_interview_report
 
 
@@ -18,16 +19,38 @@ def load_api_keys(filepath):
 
 def run_interview(state, *, graph_runner=graph, input_fn=input, output_fn=print):
     """사용자 입력과 그래프 실행 사이에 명시적인 턴 경계를 둡니다."""
-    while state.get("next_step") != "summarize":
-        output_fn("\n[질문]\n" + state["current_question"])
-        answer = input_fn("\n[답변 입력 · /quit 종료]:\n").strip()
-        if answer == "/quit":
-            return {**state, "next_step": "summarize"}
-        if not answer:
-            output_fn("빈 답변입니다. 내용을 입력해 주세요.")
-            continue
-        state = graph_runner.invoke({**state, "current_answer": answer})
-    return state
+    answered = len(state.get("conversation", []))
+    try:
+        while state.get("next_step") != "summarize":
+            output_fn("\n[질문]\n" + state["current_question"])
+            answer = input_fn("\n[답변 입력 · /quit 종료]:\n").strip()
+            if answer == "/quit":
+                return {**state, "next_step": "summarize", "stopped": True, "answered": answered}
+            if not answer:
+                output_fn("빈 답변입니다. 내용을 입력해 주세요.")
+                continue
+            answered += 1
+            state = graph_runner.invoke({**state, "current_answer": answer})
+    except (EOFError, KeyboardInterrupt):
+        output_fn("\n면접을 중단했습니다.")
+        return {**state, "next_step": "summarize", "stopped": True,
+                "interrupted": True, "answered": answered}
+    return {**state, "answered": answered}
+
+
+def finish_report(path, state):
+    if path is None:
+        return 0
+    try:
+        save_report(path, state)
+    except FileExistsError:
+        print("[저장 오류] 이미 존재하는 경로입니다. 새 파일명을 지정해 주세요.")
+        return 1
+    except OSError as exc:
+        print(f"[저장 오류] 보고서를 만들 수 없습니다. {exc.strerror}")
+        return 1
+    print(f"[보고서 저장] {path}")
+    return 0
 
 
 def main(argv=None):
@@ -35,13 +58,19 @@ def main(argv=None):
     parser.add_argument("resume", nargs="?", type=Path, help="PDF 또는 DOCX 이력서 경로")
     parser.add_argument("--key-file", type=Path, help="선택적 KEY=VALUE 형식 파일")
     parser.add_argument("--demo", action="store_true", help="키 없는 가상 면접 시연")
+    parser.add_argument("--report", type=Path, help="연습 요약을 저장할 새 Markdown 파일")
+    parser.add_argument("--role", choices=("backend", "qa"), help="데모에서 직접 답변할 연습 직무")
     args = parser.parse_args(argv)
+    if args.role and not args.demo:
+        parser.error("--role은 --demo와 함께 사용해 주세요.")
     if args.demo:
         if args.resume or args.key_file:
             parser.error("--demo는 이력서 경로나 키 파일 없이 실행해 주세요.")
+        if args.role:
+            from demo import run_role_practice
+            return finish_report(args.report, run_role_practice(args.role))
         from demo import run_demo
-        run_demo(run_interview)
-        return 0
+        return finish_report(args.report, run_demo(run_interview))
     if args.resume is None:
         parser.error("이력서 경로 또는 --demo를 지정해 주세요.")
     try:
@@ -53,11 +82,12 @@ def main(argv=None):
             raise ValueError("OPENAI_API_KEY 환경 변수를 설정해 주세요.")
         state = preProcessing_Interview(str(args.resume))
         state = run_interview(state)
-        summarize_interview_report(state)
-        return 0
+        if not state.get("interrupted"):
+            summarize_interview_report(state)
+        return finish_report(args.report, state)
     except (EOFError, KeyboardInterrupt):
         print("\n면접을 중단했습니다.")
-        return 0
+        return finish_report(args.report, {"stopped": True, "answered": 0})
     except (ValueError, FileNotFoundError) as exc:
         print(f"[입력 확인] {exc}")
         return 1
